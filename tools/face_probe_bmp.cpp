@@ -22,8 +22,10 @@ struct BmpImage
 
 struct ProbeResult
 {
-    FaceSegmentation::Result baseline, refined;
-    long long baselineUs = 0, refineUs = 0;
+    FaceSegmentation::Result baseline, jaw;
+    FaceSegmentation::BaselineStages stages;
+    JawRefiner::Curve curve;
+    long long baselineUs = 0, jawUs = 0;
 };
 
 static std::uint16_t Read16(const std::vector<unsigned char>& b, std::size_t i)
@@ -71,46 +73,81 @@ static bool ReadBmp(const fs::path& path, BmpImage& image)
     return true;
 }
 
-static ProbeResult Probe(const BmpImage& image)
+static ProbeResult Probe(const BmpImage& image, bool captureStages = false)
 {
     const int mw = image.width / 4, mh = image.height / 4;
+    const int pixels = image.width * image.height;
+    std::vector<unsigned char> yuv(pixels * 2);
+    unsigned char* fullY = yuv.data();
+    unsigned char* fullU = fullY + pixels;
+    unsigned char* fullV = fullU + pixels / 2;
+    for (int y = 0; y < image.height; ++y)
+        for (int x = 0; x < image.width; ++x)
+        {
+            const int bmpY = image.storedHeight > 0 ? image.height - 1 - y : y;
+            const std::size_t i = static_cast<std::size_t>(image.offset +
+                image.stride * bmpY + static_cast<std::uint64_t>(x) * 3);
+            const int b = image.bytes[i], g = image.bytes[i + 1], r = image.bytes[i + 2];
+            fullY[y * image.width + x] = static_cast<unsigned char>(
+                static_cast<int>(0.299 * r + 0.587 * g + 0.114 * b));
+            if (x % 2 == 0)
+            {
+                const int chroma = y * (image.width / 2) + x / 2;
+                fullU[chroma] = static_cast<unsigned char>(
+                    static_cast<int>(-0.1687 * r - 0.3313 * g + 0.5 * b + 128));
+                fullV[chroma] = static_cast<unsigned char>(
+                    static_cast<int>(0.5 * r - 0.4187 * g - 0.0813 * b + 128));
+            }
+        }
+    const int reducedYStride = image.width / 2;
+    std::vector<unsigned char> reducedY(reducedYStride * mh);
     std::vector<unsigned char> u(mw * mh), v(mw * mh);
     for (int y = 0; y < mh; ++y)
+    {
+        for (int x = 0; x < reducedYStride; ++x)
+            reducedY[y * reducedYStride + x] =
+                fullY[(y * 4) * image.width + x * 2];
         for (int x = 0; x < mw; ++x)
         {
-            const int sourceY = y * 4;
-            const int bmpY = image.storedHeight > 0 ? image.height - 1 - sourceY : sourceY;
-            const std::size_t i = static_cast<std::size_t>(image.offset +
-                image.stride * bmpY + static_cast<std::uint64_t>(x * 4) * 3);
-            const int b = image.bytes[i], g = image.bytes[i + 1], r = image.bytes[i + 2];
-            u[y * mw + x] = static_cast<unsigned char>(
-                static_cast<int>(-0.1687 * r - 0.3313 * g + 0.5 * b + 128));
-            v[y * mw + x] = static_cast<unsigned char>(
-                static_cast<int>(0.5 * r - 0.4187 * g - 0.0813 * b + 128));
+            const int chroma = (y * 4) * (image.width / 2) + x * 2;
+            u[y * mw + x] = fullU[chroma];
+            v[y * mw + x] = fullV[chroma];
         }
+    }
     ProbeResult result;
     const auto start = std::chrono::steady_clock::now();
-    result.baseline = FaceSegmentation::RunBaseline(u.data(), v.data(), mw, mh);
+    result.baseline = FaceSegmentation::RunBaseline(
+        u.data(), v.data(), mw, mh, captureStages ? &result.stages : nullptr);
     const auto middle = std::chrono::steady_clock::now();
-    result.refined = FaceSegmentation::RefineHeadRegion(result.baseline, mw, mh);
+    result.jaw = FaceSegmentation::RunJawRefined(u.data(), v.data(), mw, mh,
+        reducedY.data(), reducedYStride, &result.curve);
     const auto end = std::chrono::steady_clock::now();
     result.baselineUs = std::chrono::duration_cast<std::chrono::microseconds>(
         middle - start).count();
-    result.refineUs = std::chrono::duration_cast<std::chrono::microseconds>(
+    result.jawUs = std::chrono::duration_cast<std::chrono::microseconds>(
         end - middle).count();
     return result;
+}
+
+static bool WriteMaskBytes(const fs::path& path,
+                           const std::vector<unsigned char>& mask,
+                           int width, int height)
+{
+    if (mask.size() != static_cast<std::size_t>(width) * height)
+        return false;
+    std::ofstream out(path, std::ios::binary);
+    if (!out)
+        return false;
+    out << "P5\n" << width << ' ' << height << "\n255\n";
+    out.write(reinterpret_cast<const char*>(mask.data()),
+              static_cast<std::streamsize>(mask.size()));
+    return static_cast<bool>(out);
 }
 
 static bool WriteMask(const fs::path& path, const FaceSegmentation::Result& face,
                       int width, int height)
 {
-    std::ofstream out(path, std::ios::binary);
-    if (!out)
-        return false;
-    out << "P5\n" << width << ' ' << height << "\n255\n";
-    out.write(reinterpret_cast<const char*>(face.mask.data()),
-              static_cast<std::streamsize>(face.mask.size()));
-    return static_cast<bool>(out);
+    return WriteMaskBytes(path, face.mask, width, height);
 }
 
 static bool WriteOverlay(const fs::path& path, const BmpImage& image,
@@ -145,64 +182,117 @@ static bool WriteOverlay(const fs::path& path, const BmpImage& image,
     return static_cast<bool>(file);
 }
 
+static bool WriteCandidateLine(const fs::path& path, const BmpImage& image,
+                               const JawRefiner::Curve& curve)
+{
+    std::vector<unsigned char> out = image.bytes;
+    for (int x = curve.left; x <= curve.right; ++x)
+    {
+        const int originalX = x * 4 + 2;
+        const int row = static_cast<int>(
+            std::round(curve.rows[x - curve.left] * 4.0 + 2.0));
+        for (int py = row; py < row + 2; ++py)
+            for (int px = originalX - 2; px < originalX + 2; ++px)
+        {
+            if (px < 0 || px >= image.width || py < 0 || py >= image.height)
+                continue;
+            const int bmpY = image.storedHeight > 0 ? image.height - 1 - py : py;
+            const std::size_t i = static_cast<std::size_t>(image.offset +
+                image.stride * bmpY + static_cast<std::uint64_t>(px) * 3);
+            out[i] = 0;
+            out[i + 1] = out[i + 2] = 255;
+        }
+    }
+    std::ofstream file(path, std::ios::binary);
+    if (!file)
+        return false;
+    file.write(reinterpret_cast<const char*>(out.data()),
+               static_cast<std::streamsize>(out.size()));
+    return static_cast<bool>(file);
+}
+
 static bool WriteResults(const fs::path& prefix, const BmpImage& image,
                          const ProbeResult& result)
 {
     const int mw = image.width / 4, mh = image.height / 4;
     return WriteMask(prefix.string() + "_baseline.pgm", result.baseline, mw, mh) &&
-           WriteMask(prefix.string() + "_refined.pgm", result.refined, mw, mh) &&
+           WriteMask(prefix.string() + "_jaw.pgm", result.jaw, mw, mh) &&
            WriteOverlay(prefix.string() + "_baseline.bmp", image, result.baseline, false) &&
-           WriteOverlay(prefix.string() + "_refined.bmp", image, result.refined, true);
+           WriteOverlay(prefix.string() + "_jaw.bmp", image, result.jaw, true) &&
+           WriteCandidateLine(prefix.string() + "_candidate.bmp", image, result.curve);
+}
+
+static bool WriteStages(const fs::path& prefix, const BmpImage& image,
+                        const ProbeResult& result)
+{
+    const int mw = image.width / 4, mh = image.height / 4;
+    // 阶段图仅供离线记录；最终图直接复用实际算法的输出。
+    return WriteMaskBytes(prefix.string() + "_threshold.pgm", result.stages.threshold, mw, mh) &&
+           WriteMaskBytes(prefix.string() + "_opened.pgm", result.stages.opened, mw, mh) &&
+           WriteMaskBytes(prefix.string() + "_closed.pgm", result.stages.closed, mw, mh) &&
+           WriteMaskBytes(prefix.string() + "_largest.pgm", result.stages.largest, mw, mh);
 }
 
 static void WriteCsvHeader(std::ostream& out)
 {
     out << "file,width,height,baseline_left,baseline_top,baseline_width,"
-           "baseline_height,baseline_pixels,baseline_us,refined_left,"
-           "refined_top,refined_width,refined_height,refined_pixels,refine_us\n";
+           "baseline_height,baseline_pixels,baseline_us,jaw_left,jaw_top,"
+           "jaw_width,jaw_height,jaw_pixels,jaw_us,jaw_found,center_x,"
+           "head_width,peak_row,chin_row,curve_center_y\n";
 }
 
 static void WriteCsvRow(std::ostream& out, const std::string& name,
                         const BmpImage& image, const ProbeResult& result)
 {
     const auto& b = result.baseline;
-    const auto& r = result.refined;
+    const auto& j = result.jaw;
+    const auto& c = result.curve;
+    const double center = c.rows.empty() ? -1.0 : c.rows[c.rows.size() / 2];
     out << '"' << name << "\"," << image.width << ',' << image.height << ','
         << b.left << ',' << b.top << ',' << b.width << ',' << b.height << ','
         << b.pixelCount << ',' << result.baselineUs << ','
-        << r.left << ',' << r.top << ',' << r.width << ',' << r.height << ','
-        << r.pixelCount << ',' << result.refineUs << '\n';
+        << j.left << ',' << j.top << ',' << j.width << ',' << j.height << ','
+        << j.pixelCount << ',' << result.jawUs << ',' << c.valid << ','
+        << c.centerX << ',' << c.headWidth << ',' << c.peakRow << ','
+        << c.chinRow << ','
+        << center << '\n';
 }
 
 int main(int argc, char** argv)
 {
     const bool batch = argc == 4 && std::string(argv[1]) == "--batch";
-    if (!(argc == 3 || batch))
+    const bool stages = argc == 4 && std::string(argv[1]) == "--stages";
+    if (!(argc == 3 || batch || stages))
     {
         std::fprintf(stderr, "usage: face_probe_bmp input.bmp output_prefix\n"
+                             "   or: face_probe_bmp --stages input.bmp output_prefix\n"
                              "   or: face_probe_bmp --batch input_dir output_dir\n");
         return 2;
     }
     if (!batch)
     {
         BmpImage image;
-        if (!ReadBmp(argv[1], image))
+        const char* input = argv[stages ? 2 : 1];
+        const char* prefix = argv[stages ? 3 : 2];
+        if (!ReadBmp(input, image))
         {
             std::fprintf(stderr, "expected uncompressed 24-bit BMP with width divisible by 16 and height divisible by 4\n");
             return 2;
         }
-        const ProbeResult result = Probe(image);
-        if (!WriteResults(argv[2], image, result))
+        const ProbeResult result = Probe(image, stages);
+        if (!WriteResults(prefix, image, result) ||
+            (stages && !WriteStages(prefix, image, result)))
             return 2;
-        std::ofstream csv(std::string(argv[2]) + ".csv");
+        std::ofstream csv(std::string(prefix) + ".csv");
         WriteCsvHeader(csv);
-        WriteCsvRow(csv, fs::path(argv[1]).filename().string(), image, result);
+        WriteCsvRow(csv, fs::path(input).filename().string(), image, result);
         std::printf("baseline: %d %d %d %d pixels=%d time=%lldus\n",
             result.baseline.left, result.baseline.top, result.baseline.width,
             result.baseline.height, result.baseline.pixelCount, result.baselineUs);
-        std::printf("refined:  %d %d %d %d pixels=%d time=%lldus\n",
-            result.refined.left, result.refined.top, result.refined.width,
-            result.refined.height, result.refined.pixelCount, result.refineUs);
+        std::printf("jaw:      %d %d %d %d pixels=%d time=%lldus found=%d\n",
+            result.jaw.left, result.jaw.top, result.jaw.width,
+            result.jaw.height, result.jaw.pixelCount, result.jawUs,
+            result.curve.valid);
         return csv ? 0 : 2;
     }
     const fs::path inputDir(argv[2]), outputDir(argv[3]);
