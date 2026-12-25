@@ -51,3 +51,9 @@ Desktop.ini
 
 # 本机原始视频体积较大，迭代目录只保存压缩后的测试结果
 /fig/*.mp4
+# >>> ELANTIO:BOOTSTRAP:BEGIN >>>
+.elantio/local/
+.elantio/runs/
+.elantio/config.local.*
+.elantio/managed/**/binding.json
+# <<< ELANTIO:BOOTSTRAP:END <<<

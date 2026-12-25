@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "project_id": "dsp",
+  "task_states": [
+    "tasks/elantio-onboarding/state.json"
+  ],
+  "status": "planned",
+  "healthy": true,
+  "source_fingerprint": "f768e6520a5a4bd450df4a9eed7c2dd81ea4eb8813ad810827b3e6d2cdc993a9",
+  "summary": {
+    "total_tasks": 1,
+    "direct_tasks": 1,
+    "descendant_projects": 0,
+    "execution_counts": {
+      "draft": 1
+    },
+    "acceptance_counts": {
+      "unknown": 1
+    },
+    "integration_counts": {
+      "unknown": 1
+    },
+    "resource_counts": {
+      "unrecorded": 1
+    },
+    "nodes": {
+      "total": 0,
+      "completed": 0,
+      "pending": 0,
+      "running": 0,
+      "blocked": 0,
+      "stale": 0,
+      "other": 0
+    },
+    "blocked_reasons": [],
+    "remaining_items": [],
+    "evidence_index": [],
+    "tasks": {
+      "elantio-onboarding": {
+        "title": "Elantio 0.1.0 接入验收",
+        "status": "draft",
+        "depends_on": [],
+        "execution": {
+          "status": "draft",
+          "source": "state.json",
+          "binding": "unbound"
+        },
+        "acceptance": {
+          "verdict": "unknown",
+          "gate_ids": []
+        },
+        "integration": {
+          "status": "unknown"
+        },
+        "resources": {
+          "status": "unrecorded"
+        },
+        "nodes": {
+          "total": 0,
+          "completed": 0,
+          "completed_ids": [],
+          "incomplete_ids": []
+        },
+        "blockers": [],
+        "remaining": [],
+        "evidence": [],
+        "updated_at": null,
+        "healthy": true
+      }
+    },
+    "children": {}
+  },
+  "issues": []
+}

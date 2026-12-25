@@ -1,0 +1,3 @@
+schema_version: 1
+projects:
+  dsp: projects/dsp/project.yaml
